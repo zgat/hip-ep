@@ -1238,8 +1238,7 @@ hipError_t launch_per_token(hipStream_t stream, const void *query,
                             int block_size, int max_blocks, int cache_slots,
                             float scale, float *partials_scratch,
                             size_t partials_scratch_bytes) {
-  int wave_size = 32;
-  (void)hipDeviceGetAttribute(&wave_size, hipDeviceAttributeWarpSize, 0);
+  const int wave_size = hipdnn_device_wave_size();
   const int num_waves = kAttentionThreads / wave_size;
   const size_t shared_bytes =
       (2 * static_cast<size_t>(num_waves) +
