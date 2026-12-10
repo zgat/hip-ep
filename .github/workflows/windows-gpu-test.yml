@@ -8,7 +8,9 @@ name: Windows GPU Test
 # benchmark (job vlm_benchmark, in parallel with test on its own runner) and
 # the GenAI accuracy suite (job genai_accuracy, on the runners in its matrix,
 # currently Strix and GptHalo) on the self-hosted AMD GPU boxes against the
-# gpu-test-package and hip-python-package artifacts of the same run.
+# gpu-test-package artifact of the same run. The OGA Python wheel smoke runs
+# in the GptHalo leg of genai_accuracy, the only job that downloads the
+# hip-python-package artifact.
 # perf_summary then combines the OGA and VLM results into one TTFT / TPS
 # vs main report and gates on it.
 #
@@ -75,9 +77,6 @@ jobs:
           taskkill /f /im model_benchmark.exe >nul 2>&1 || ver >nul
           if exist gpu-test-package rd /s /q gpu-test-package
           if exist oga-results rd /s /q oga-results
-          if exist oga-smoke-venv rd /s /q oga-smoke-venv
-          if exist oga-smoke-results rd /s /q oga-smoke-results
-          if exist wheelpkg rd /s /q wheelpkg
 
       - name: Download GPU test package
         if: ${{ !inputs.docs_only && success() }}
@@ -85,13 +84,6 @@ jobs:
         with:
           name: gpu-test-package
           path: gpu-test-package
-
-      - name: Download Python wheel package
-        if: ${{ !inputs.docs_only && success() }}
-        uses: actions/download-artifact@v4
-        with:
-          name: hip-python-package
-          path: wheelpkg
 
       - name: Run onnxruntime_perf_test (GPU)
         if: ${{ !inputs.docs_only && success() }}
@@ -429,47 +421,6 @@ jobs:
           }
           exit $failed
 
-      - name: Setup Python 3.14 (wheel smoke)
-        if: ${{ !inputs.docs_only && !cancelled() }}
-        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
-        with:
-          python-version: "3.14"
-
-      - name: Run OGA wheel smoke (Python)
-        if: ${{ !inputs.docs_only && !cancelled() }}
-        timeout-minutes: 40
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $PSNativeCommandUseErrorActionPreference = $false
-
-          $model = "${{ runner.workspace }}\amdgpu-oga-models\Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml"
-          if (-not (Test-Path $model)) { Write-Host "[SKIP] model not found: $model"; exit 0 }
-
-          $pkg = "$PWD\wheelpkg"
-          $venv = "$PWD\oga-smoke-venv"
-          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
-          python -m venv $venv
-          $py = "$venv\Scripts\python.exe"
-
-          Push-Location "$pkg\wheels"
-          & $py -m pip install --quiet `
-            (Get-Item onnxruntime_directml-*.whl).Name `
-            (Get-Item onnxruntime_genai_directml-*.whl).Name `
-            psutil tqdm pandas
-          if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Host "[ERROR] wheels install failed"; exit 1 }
-          & $py -m pip install --quiet --no-deps `
-            (Get-Item onnxruntime_ep_amdgpu-*.whl).Name `
-            (Get-Item onnxruntime_ep_hip-*.whl).Name
-          Pop-Location
-          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] EP wheel install failed"; exit 1 }
-
-          New-Item -ItemType Directory -Force -Path oga-smoke-results | Out-Null
-          & $py "$pkg\run_onnx.py" --benchmark "$pkg\benchmark_e2e.py" `
-            -i $model -l 128 -g 128 -r 5 -w 1 -b 1 -v --use_random_tokens `
-            2>&1 | Tee-Object -FilePath "oga-smoke-results\Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml.txt"
-          exit $LASTEXITCODE
-
       # perf_summary parses these into the OGA table and TTFT / TPS vs main.
       - name: Upload OGA results
         if: ${{ !inputs.docs_only && !cancelled() }}
@@ -557,29 +508,6 @@ jobs:
             $epctxSection += "`n## EPContext Import Performance`n`n" + $perfHeader + $epctxImportRows
           }
 
-          # --- OGA Python wheel smoke (benchmark_e2e.py) results ---
-          $smokeRows = ""
-          foreach ($f in (Get-ChildItem "oga-smoke-results/*.txt" -ErrorAction SilentlyContinue)) {
-            $model = $f.BaseName
-            $content = Get-Content $f.FullName -Raw
-            $ppMatch = [regex]::Match($content, 'Average Prompt Processing Throughput \(per token\):\s+([\d.]+)')
-            $tgMatch = [regex]::Match($content, 'Average Token Generation Throughput \(per token\):\s+([\d.]+)')
-            $ttft = if ($ppMatch.Success) { "{0:F0}" -f (128.0 / [double]$ppMatch.Groups[1].Value * 1000) } else { "-" }
-            $tps  = if ($tgMatch.Success) { "{0:F1}" -f [double]$tgMatch.Groups[1].Value } else { "-" }
-            if ($tgMatch.Success) {
-              $smokeRows += "| $model | $ttft | $tps |`n"
-            } else {
-              $smokeRows += "| $model | failed | - |`n"
-            }
-          }
-          $smokeSection = ""
-          if ($smokeRows) {
-            $smokeSection = "`n## OGA Wheel Smoke (Python benchmark_e2e.py)`n`n" +
-                            "| Model | TTFT (ms) | TPS |`n" +
-                            "|-------|----:|----:|`n" +
-                            $smokeRows
-          }
-
           $dllRows = Get-DllSizeRows "gpu-test-package/bin"
           $dllSection = ""
           if ($dllRows) {
@@ -591,7 +519,7 @@ jobs:
 
           $footer = "`nRun: [${{ github.run_number }}]($runUrl) - Commit: ``$sha``"
           # OGA / VLM TTFT / TPS and the comparison with main: see perf_summary.
-          $summary = $dllSection + $header + $tableRows + $epctxSection + $smokeSection + $footer
+          $summary = $dllSection + $header + $tableRows + $epctxSection + $footer
 
           # Always write to step summary and log
           Write-Host $summary
@@ -829,7 +757,6 @@ jobs:
         shell: cmd
         run: |
           if exist gpu-test-package rd /s /q gpu-test-package
-          if exist wheelpkg rd /s /q wheelpkg
           if exist vlm-venv rd /s /q vlm-venv
           if exist vlm-results rd /s /q vlm-results
 
@@ -838,12 +765,6 @@ jobs:
         with:
           name: gpu-test-package
           path: gpu-test-package
-
-      - name: Download Python wheel package
-        uses: actions/download-artifact@v4
-        with:
-          name: hip-python-package
-          path: wheelpkg
 
       # The venv needs Python 3.14 (the package wheels are cp314).
       - name: Setup Python 3.14
@@ -864,7 +785,9 @@ jobs:
           if (-not (Test-Path $vlmImage)) { Write-Host "[SKIP] VLM image not found: $vlmImage"; exit 0 }
 
           $bin = "$PWD\gpu-test-package\bin"
-          $script = "$PWD\wheelpkg\vlm_benchmark.py"
+          # windows-build-real.yml stages vlm_benchmark.py (VLM_BENCHMARK_REF)
+          # into gpu-test-package/bin, so this job needs no hip-python-package.
+          $script = "$bin\vlm_benchmark.py"
           if (-not (Test-Path $script)) { Write-Host "[SKIP] vlm_benchmark.py not found: $script"; exit 0 }
 
           $venv = "$PWD\vlm-venv"
@@ -1301,7 +1224,9 @@ jobs:
   # against that runner's latest main results. To add a runner, add a matrix
   # entry with its label, a unique artifact name, and the models (space
   # separated) that fit in its GPU memory. merge_queue_runner, when set, is the
-  # label used instead of runner for merge-queue runs.
+  # label used instead of runner for merge-queue runs. The entry with
+  # wheel_smoke: true also runs the OGA Python wheel smoke, so a broken wheel
+  # fails this matrix and therefore gpu_test / genai_accuracy_gate.
   # See test/genai_accuracy/README.md.
   genai_accuracy:
     if: ${{ !inputs.docs_only }}
@@ -1321,6 +1246,7 @@ jobs:
           # loading its weights.
           - runner: GptHalo
             artifact_name: genai-accuracy-results-gpthalo
+            wheel_smoke: true
             models: >-
               Qwen3.8-Flash-Next
               Qwen3.8-27B-fp16-ve-fp16-int4-k_quant-gs128-text-dml-onnx
@@ -1351,6 +1277,9 @@ jobs:
           if exist genai-accuracy-results rd /s /q genai-accuracy-results
           if exist genai-accuracy-baseline rd /s /q genai-accuracy-baseline
           del /q genai-accuracy-summary.md genai-accuracy-report.md genai-accuracy-regressions.txt >nul 2>&1 || ver >nul
+          if exist wheelpkg rd /s /q wheelpkg
+          if exist oga-smoke-venv rd /s /q oga-smoke-venv
+          if exist oga-smoke-results rd /s /q oga-smoke-results
 
       # The script and its venv need Python 3.14 (the package wheels are
       # cp314); a self-hosted runner's PATH may have none.
@@ -1364,6 +1293,13 @@ jobs:
         with:
           name: gpu-test-package
           path: gpu-test-package
+
+      - name: Download Python wheel package
+        if: ${{ matrix.wheel_smoke }}
+        uses: actions/download-artifact@v4
+        with:
+          name: hip-python-package
+          path: wheelpkg
 
       # -----------------------------------------------------------------------
       # GenAI accuracy: hipdnn-accuracy-test on each model in matrix.models
@@ -1422,6 +1358,60 @@ jobs:
             if ($LASTEXITCODE -ne 0) { Write-Host "ERROR: GenAI accuracy run failed for $model"; $failed = 1 }
           }
           exit $failed
+
+      # Installs this run's ORT, OGA and EP wheels into a fresh venv and runs
+      # OGA's benchmark_e2e.py on the staged Llama model through the EP.
+      # It verifies installation and inference, not performance; the result
+      # goes to the job summary.
+      - name: Run OGA wheel smoke (Python)
+        if: ${{ !cancelled() && matrix.wheel_smoke }}
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $modelName = "Llama-3.1-8B-awq-g128-int4-asym-fp16-onnx-dml"
+          $model = "${{ runner.workspace }}\amdgpu-oga-models\$modelName"
+          if (-not (Test-Path $model)) { Write-Host "[SKIP] model not found: $model"; exit 0 }
+
+          $pkg = "$PWD\wheelpkg"
+          $venv = "$PWD\oga-smoke-venv"
+          if (Test-Path $venv) { Remove-Item $venv -Recurse -Force }
+          python -m venv $venv
+          $py = "$venv\Scripts\python.exe"
+
+          Push-Location "$pkg\wheels"
+          & $py -m pip install --quiet `
+            (Get-Item onnxruntime_directml-*.whl).Name `
+            (Get-Item onnxruntime_genai_directml-*.whl).Name `
+            psutil tqdm pandas
+          if ($LASTEXITCODE -ne 0) { Pop-Location; Write-Host "[ERROR] wheels install failed"; exit 1 }
+          & $py -m pip install --quiet --no-deps `
+            (Get-Item onnxruntime_ep_amdgpu-*.whl).Name `
+            (Get-Item onnxruntime_ep_hip-*.whl).Name
+          Pop-Location
+          if ($LASTEXITCODE -ne 0) { Write-Host "[ERROR] EP wheel install failed"; exit 1 }
+
+          New-Item -ItemType Directory -Force -Path oga-smoke-results | Out-Null
+          $log = "oga-smoke-results\$modelName.txt"
+          & $py "$pkg\run_onnx.py" --benchmark "$pkg\benchmark_e2e.py" `
+            -i $model -l 128 -g 128 -r 5 -w 1 -b 1 -v --use_random_tokens `
+            2>&1 | Tee-Object -FilePath $log
+          $exitCode = $LASTEXITCODE
+
+          $content = Get-Content $log -Raw
+          $ppMatch = [regex]::Match($content, 'Average Prompt Processing Throughput \(per token\):\s+([\d.]+)')
+          $tgMatch = [regex]::Match($content, 'Average Token Generation Throughput \(per token\):\s+([\d.]+)')
+          $ttft = if ($ppMatch.Success) { "{0:F0}" -f (128.0 / [double]$ppMatch.Groups[1].Value * 1000) } else { "-" }
+          $tps = if ($tgMatch.Success) { "{0:F1}" -f [double]$tgMatch.Groups[1].Value } else { "failed" }
+          $summary = "## OGA Wheel Smoke (Python benchmark_e2e.py)`n`n" +
+                     "Runner: ${{ runner.name }}`n`n" +
+                     "| Model | TTFT (ms) | TPS |`n" +
+                     "|-------|----:|----:|`n" +
+                     "| $modelName | $ttft | $tps |`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+          exit $exitCode
 
       # One artifact; each model's results are in its own subdirectory.
       - name: Upload GenAI accuracy results
